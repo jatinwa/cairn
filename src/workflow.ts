@@ -1,7 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
 import { parseDuration, type Duration } from "./duration.js";
-import { CairnError, EngineError } from "./errors.js";
+import { CairnError, EngineError, JournalLimitError } from "./errors.js";
 import { beginStep, completeStep, failStep, type Journal } from "./journal.js";
 import { idempotencyKey, stepKey } from "./keys.js";
 import {
@@ -53,6 +53,13 @@ export interface WorkflowDefinition<Input = unknown, Output = unknown> {
  */
 export type RegisteredWorkflow = WorkflowDefinition<never, unknown>;
 
+/**
+ * Journal entries a run may hold before `continueAsNew` is required — design
+ * doc §5.3. Resume cost grows with journal length, so this is a ceiling on how
+ * slow a resume can get.
+ */
+export const DEFAULT_JOURNAL_LIMIT = 10_000;
+
 export interface StepOptions {
   /** Overrides the workflow's retry policy for this step only. */
   readonly retry?: Partial<RetryPolicy>;
@@ -86,7 +93,9 @@ export type Suspension =
     }
   | { readonly kind: "fenced"; readonly key: string }
   /** The run was asked to stop, and execution has unwound to a safe point. */
-  | { readonly kind: "cancelled"; readonly key: string };
+  | { readonly kind: "cancelled"; readonly key: string }
+  /** The workflow asked to carry on in a fresh run with an empty journal. */
+  | { readonly kind: "continue"; readonly input: unknown };
 
 export interface ExecutionState {
   readonly runId: string;
@@ -100,6 +109,10 @@ export interface ExecutionState {
   /** Aborted when this run has been asked to stop. */
   readonly signal: AbortSignal;
   readonly tracer: Tracer;
+  /** Journal entries this run may hold before `continueAsNew` is required. */
+  readonly journalLimit: number;
+  /** New journal entries opened during this attempt. */
+  added: number;
   suspend(suspension: Suspension): void;
   /**
    * Set when the engine's own bookkeeping failed. Recorded here rather than
@@ -179,8 +192,16 @@ export async function step<T>(
   const key = nextKey(state, name);
   const recorded = state.journal.get(key);
 
+  // Replay first. Both of these are the journal speaking about work that has
+  // already happened, so they answer before anything about the current attempt
+  // gets a say.
   if (recorded?.status === "completed") {
     return recorded.output as T;
+  }
+  if (recorded?.status === "failed") {
+    throw new CairnError(
+      `Step ${key} failed permanently on an earlier attempt: ${describe(recorded.error)}`,
+    );
   }
 
   // Checked at the boundary as well as inside the step, so cancellation still
@@ -190,10 +211,12 @@ export async function step<T>(
     state.suspend({ kind: "cancelled", key });
     return never<T>();
   }
-  if (recorded?.status === "failed") {
-    throw new CairnError(
-      `Step ${key} failed permanently on an earlier attempt: ${describe(recorded.error)}`,
-    );
+
+  // After the replay checks, not before. A step read back from the journal must
+  // still hand over its recorded result even on an over-length journal, or a
+  // long run could never be resumed far enough to reach its own continueAsNew.
+  if (state.journal.size + state.added >= state.journalLimit) {
+    throw new JournalLimitError(state.journalLimit);
   }
 
   const attempt = await engine(state, `open step ${key}`, () =>
@@ -204,6 +227,10 @@ export async function step<T>(
     // no longer the worker in charge of this run.
     state.suspend({ kind: "fenced", key });
     return never<T>();
+  }
+
+  if (recorded === undefined) {
+    state.added += 1;
   }
 
   const policy =
@@ -286,12 +313,21 @@ export async function sleep(name: string, duration: Duration): Promise<void> {
     return never<void>();
   }
 
+  // A sleep is a journal entry too, so it counts against the same cap. Leaving
+  // it out would make the bound a lie for any workflow that mostly waits.
+  if (state.journal.size + state.added >= state.journalLimit) {
+    throw new JournalLimitError(state.journalLimit);
+  }
+
   const until = new Date(Date.now() + parseDuration(duration));
   const attempt = await engine(state, `open sleep ${key}`, () =>
     beginStep(state.client, { runId: state.runId, key }),
   );
   if (attempt === undefined) {
     return;
+  }
+  if (recorded === undefined) {
+    state.added += 1;
   }
 
   await engine(state, `record sleep ${key}`, () =>
@@ -303,6 +339,30 @@ export async function sleep(name: string, duration: Duration): Promise<void> {
   );
   state.suspend({ kind: "sleep", until, key });
   return never<void>();
+}
+
+/**
+ * End this run and carry on in a fresh one with an empty journal.
+ *
+ * The successor keeps the same `workflowId`, so it remains the one open run for
+ * that key, and is linked back to its predecessor. Use it for workflows that
+ * would otherwise accumulate journal entries forever — a subscription that
+ * renews monthly, a poller that never finishes.
+ *
+ * Nothing after this call runs.
+ */
+export async function continueAsNew(input?: unknown): Promise<never> {
+  const state = current("continueAsNew");
+
+  // A cancelled run stops; it does not start a successor that would then have
+  // to be cancelled too.
+  if (state.signal.aborted) {
+    state.suspend({ kind: "cancelled", key: "continue-as-new" });
+    return never<never>();
+  }
+
+  state.suspend({ kind: "continue", input });
+  return never<never>();
 }
 
 /** Build a {@link WorkflowContext} for an execution. */

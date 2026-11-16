@@ -15,9 +15,11 @@ export {
 } from "./worker.js";
 
 export {
+  continueAsNew,
   defineWorkflow,
   sleep,
   step,
+  DEFAULT_JOURNAL_LIMIT,
   type RegisteredWorkflow,
   type StepOptions,
   type WorkflowContext,
@@ -32,6 +34,7 @@ export {
   InvalidDurationError,
   InvalidRetryPolicyError,
   InvalidStepNameError,
+  JournalLimitError,
   MigrationChecksumError,
   MigrationError,
   NonRetryableError,
@@ -74,6 +77,7 @@ export {
   cancelRun,
   claimTasks,
   closeRun,
+  continueRunAsNew,
   deleteTask,
   getRun,
   heartbeatTask,
@@ -84,6 +88,8 @@ export {
   releaseTask,
   stalledRunCounts,
   startRun,
+  sweepClosedRuns,
+  DEFAULT_RETENTION,
   DEFAULT_CLAIM_LIMIT,
   DEFAULT_LEASE,
   type CancelResult,
@@ -91,6 +97,7 @@ export {
   type ClaimedTask,
   type CloseRunOptions,
   type ClosedRunStatus,
+  type ContinueAsNewOptions,
   type HeartbeatResult,
   type QueueHealth,
   type ReleaseOptions,
@@ -98,8 +105,18 @@ export {
   type RunStatus,
   type StartRunOptions,
   type StartRunResult,
+  type SweepOptions,
+  type SweepResult,
   type TaskLease,
 } from "./store.js";
+
+export {
+  encodeError,
+  encodePayload,
+  PayloadTooLargeError,
+  MAX_PAYLOAD_BYTES,
+  OFFLOAD_THRESHOLD_BYTES,
+} from "./payload.js";
 
 export { parseDuration, type Duration } from "./duration.js";
 

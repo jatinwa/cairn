@@ -98,6 +98,27 @@ export class EngineError extends CairnError {
   }
 }
 
+/**
+ * A run's journal has grown past its limit.
+ *
+ * Every resume replays the workflow function and reads the journal back, so an
+ * unbounded journal makes a run slower to resume the longer it lives. The fix
+ * is `continueAsNew`, which starts a successor run with an empty journal.
+ */
+export class JournalLimitError extends CairnError {
+  readonly limit: number;
+
+  constructor(limit: number) {
+    super(
+      `This run's journal has reached its limit of ${limit} steps. Call ` +
+        `continueAsNew() to carry on in a fresh run, or raise journalLimit if ` +
+        `the workflow genuinely needs a longer journal.`,
+    );
+    this.name = "JournalLimitError";
+    this.limit = limit;
+  }
+}
+
 /** An argument to a public function was outside its contract. */
 export class InvalidArgumentError extends CairnError {
   constructor(message: string) {

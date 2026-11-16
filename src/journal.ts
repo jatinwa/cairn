@@ -1,4 +1,5 @@
-import { InvalidArgumentError, serialiseError } from "./errors.js";
+import { InvalidArgumentError } from "./errors.js";
+import { encodeError, encodePayload } from "./payload.js";
 import { SCHEMA_NAME, type SqlExecutor } from "./sql.js";
 
 export type StepStatus = "running" | "completed" | "failed";
@@ -158,11 +159,7 @@ export async function completeStep(
      WHERE id = (SELECT run_id FROM recorded)
     RETURNING id
     `,
-    [
-      options.runId,
-      options.key,
-      options.output === undefined ? null : JSON.stringify(options.output),
-    ],
+    [options.runId, options.key, encodePayload(options.output, "A step's result")],
   );
 
   return result.rows.length === 1;
@@ -182,7 +179,7 @@ export async function failStep(
 ): Promise<boolean> {
   requireKey(options.key);
 
-  const error = JSON.stringify(serialiseError(options.error));
+  const error = encodeError(options.error);
 
   const result = options.permanent
     ? await client.query(

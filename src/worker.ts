@@ -63,6 +63,8 @@ export interface WorkerOptions {
    * `tracer: trace.getTracer("cairn")`. Omit it and nothing is traced.
    */
   readonly tracer?: Tracer;
+  /** Journal entries a run may hold before `continueAsNew` is required. */
+  readonly journalLimit?: number;
 }
 
 export interface StopOptions {
@@ -109,6 +111,9 @@ export function createWorker(options: WorkerOptions): Worker {
     workflows,
     leaseFor: options.leaseFor ?? DEFAULT_LEASE,
     ...(options.tracer === undefined ? {} : { tracer: options.tracer }),
+    ...(options.journalLimit === undefined
+      ? {}
+      : { journalLimit: options.journalLimit }),
   };
 
   const inFlight = new Set<string>();

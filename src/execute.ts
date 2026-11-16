@@ -5,6 +5,7 @@ import { resolveRetryPolicy } from "./retry.js";
 import type { SqlExecutor } from "./sql.js";
 import {
   closeRun,
+  continueRunAsNew,
   getRun,
   markRunRunning,
   markRunSleeping,
@@ -15,6 +16,7 @@ import {
 import {
   executionStore,
   makeContext,
+  DEFAULT_JOURNAL_LIMIT,
   type ExecutionState,
   type RegisteredWorkflow,
   type Suspension,
@@ -30,6 +32,8 @@ export interface ExecuteDeps {
    * nothing is traced.
    */
   readonly tracer?: Tracer;
+  /** Journal entries a run may hold before `continueAsNew` is required. */
+  readonly journalLimit?: number;
 }
 
 export type ExecutionOutcome =
@@ -57,7 +61,9 @@ export type ExecutionOutcome =
   /** No worker here knows this workflow. The run is parked with a reason. */
   | { readonly kind: "unroutable"; readonly workflowName: string }
   /** The run was asked to stop, unwound, and is closed as cancelled. */
-  | { readonly kind: "cancelled" };
+  | { readonly kind: "cancelled" }
+  /** The run ended and handed over to a successor with an empty journal. */
+  | { readonly kind: "continued"; readonly successorRunId: string };
 
 export interface ExecuteOptions {
   /**
@@ -118,6 +124,9 @@ async function execute(
 
   span.setAttribute("cairn.workflow", run.workflowName);
   span.setAttribute("cairn.workflow_id", run.workflowId);
+  // Always reported, so the soft limit from §5.3 is something you can alert on
+  // before a run hits the hard one and fails.
+  span.setAttribute("cairn.journal_len", run.journalLen);
 
   const definition = workflows.get(run.workflowName);
   if (definition === undefined) {
@@ -158,6 +167,8 @@ async function execute(
     inFlight: new Map(),
     signal: controller.signal,
     tracer,
+    journalLimit: deps.journalLimit ?? DEFAULT_JOURNAL_LIMIT,
+    added: 0,
     suspend: (next) => {
       if (suspension === undefined) {
         suspension = next;
@@ -240,6 +251,16 @@ async function handleSuspension(
 
   if (suspension.kind === "cancelled") {
     return closeCancelled(deps, task);
+  }
+
+  if (suspension.kind === "continue") {
+    const successorRunId = await continueRunAsNew(deps.client, task, {
+      runId: task.runId,
+      input: suspension.input,
+    });
+    return successorRunId === undefined
+      ? { kind: "fenced" }
+      : { kind: "continued", successorRunId };
   }
 
   if (suspension.kind === "sleep") {

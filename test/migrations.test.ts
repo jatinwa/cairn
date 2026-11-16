@@ -50,10 +50,15 @@ describe("loadMigrations", () => {
   });
 
   it("carries every migration, not just the first", () => {
-    expect(migrations.map((migration) => migration.version)).toEqual(["001", "002"]);
+    expect(migrations.map((migration) => migration.version)).toEqual([
+      "001",
+      "002",
+      "003",
+    ]);
     expect(migrations.map((migration) => migration.name)).toEqual([
       "init",
       "cancellation",
+      "retention",
     ]);
   });
 

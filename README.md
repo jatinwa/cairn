@@ -97,6 +97,36 @@ due and that nobody is working on. If it climbs, work is waiting and not being p
 that is invisible to every rate and latency you could measure: a system doing nothing at all
 looks perfectly healthy by those.
 
+A workflow that would otherwise run forever — a subscription that renews monthly, a poller
+that never finishes — hands over to a fresh run instead of growing its journal without bound:
+
+```ts
+export const renew = defineWorkflow("renew", async (ctx, input) => {
+  await step("charge", () => charge(input.customerId));
+  await sleep("cycle", "30 days");
+  return continueAsNew({ ...input, month: input.month + 1 });
+});
+```
+
+The successor keeps the same `workflowId`, starts with an empty journal, and is linked back to
+its predecessor. Every resume replays the workflow function, so an unbounded journal means an
+ever-slower resume; past 10,000 entries a run fails and says to call this.
+
+Closed runs are swept on a schedule you own:
+
+```ts
+const { runsDeleted, done } = await sweepClosedRuns(pool, { olderThan: "7 days" });
+```
+
+This is not optional at any real volume — the design doc sizes a busy deployment in tens of
+gigabytes a day. It works in batches and tells you when there is more to do, because one
+unbounded `DELETE` over millions of rows holds a transaction open long enough to stop
+autovacuum reclaiming anything behind it.
+
+Payloads are capped at 1 MB of JSON. An oversized input or step result is refused with a clear
+error. An oversized *error* is truncated instead, because failing to record why a run failed
+would be worse than losing a stack trace.
+
 Tracing needs no dependency on our side:
 
 ```ts
@@ -141,12 +171,14 @@ does not silently retry forever.
 | `migrate.ts` | Applies the SQL schema — idempotent, and safe from several processes at once |
 | `store.ts` | Starting runs, claiming tasks, leases and fences, closing and parking runs |
 | `journal.ts` | The record of completed steps — read in one query, written once each |
-| `workflow.ts` | `defineWorkflow`, and the `step()` and `sleep()` primitives |
+| `workflow.ts` | `defineWorkflow`, and the `step()`, `sleep()` and `continueAsNew()` primitives |
 | `execute.ts` | `executeTask`, which runs one claimed task to its next suspension point |
 | `worker.ts` | `createWorker` — polling, heartbeating, concurrency, graceful shutdown |
 | `store.ts` → `cancelRun` | Cooperative cancellation, with `ctx.signal` reaching a running step |
 | `store.ts` → `queueHealth` | Whether the queue is moving, and the stalled-run counts |
 | `tracing.ts` | The `Tracer` hook — an OpenTelemetry-shaped seam with no dependency |
+| `payload.ts` | Payload size limits, and error truncation that never blocks a close |
+| `store.ts` → `sweepClosedRuns` | Batched retention deletes |
 
 The schema lives in `migrations/`, inside a dedicated `cairn` Postgres schema so it cannot
 collide with your own `run`, `step` or `task` tables. Migrating takes any client with a
@@ -161,8 +193,8 @@ await client.connect();
 await migrate(client); // safe to call on every boot
 ```
 
-Still to come: OpenTelemetry spans, continue-as-new for long journals, payload offloading and
-the retention sweep, and a CLI.
+Still to come: offloading large payloads to object storage (the `*_ref` columns exist and are
+unused), a CLI, and the load testing that checks the capacity arithmetic in the design doc.
 
 ## Development
 

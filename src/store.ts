@@ -1,5 +1,6 @@
 import { parseDuration, type Duration } from "./duration.js";
-import { CairnError, InvalidArgumentError, serialiseError } from "./errors.js";
+import { CairnError, InvalidArgumentError } from "./errors.js";
+import { encodeError, encodePayload } from "./payload.js";
 import { OPEN_STATUSES_SQL, SCHEMA_NAME, type SqlExecutor } from "./sql.js";
 
 export type RunStatus =
@@ -150,7 +151,7 @@ export async function startRun(
   const values = [
     options.workflowName,
     options.workflowId,
-    options.input === undefined ? null : JSON.stringify(options.input),
+    encodePayload(options.input, "A run's input"),
     queue,
     options.availableAt ?? null,
     options.priority ?? 0,
@@ -509,13 +510,84 @@ export async function closeRun(
       lease.fence,
       options.runId,
       options.status,
-      options.output === undefined ? null : JSON.stringify(options.output),
-      options.error === undefined ? null : JSON.stringify(serialiseError(options.error)),
+      encodePayload(options.output, "A run's output"),
+      options.error === undefined ? null : encodeError(options.error),
     ],
   );
 
   const row = (result.rows as { removed: number }[])[0];
   return row?.removed === 1;
+}
+
+export interface ContinueAsNewOptions {
+  readonly runId: string;
+  /** The successor's input. `undefined` becomes SQL NULL. */
+  readonly input?: unknown;
+}
+
+/**
+ * End a run and start its successor, as one statement.
+ *
+ * This has to be atomic, and not merely for tidiness: the
+ * `run_open_per_workflow_id` index permits exactly one open run per
+ * `(workflow_name, workflow_id)`, so closing the predecessor and inserting the
+ * successor in two steps would either leave a gap another `startRun` could
+ * win, or be rejected outright.
+ *
+ * The successor inherits the workflow name and id, is linked back through
+ * `predecessor_id`, and gets a fresh task on the same queue and priority as the
+ * one being retired — so a run continued fifty times stays where it was put.
+ *
+ * Returns the successor's id, or `undefined` if the caller no longer owns the
+ * task or the run was already closed.
+ */
+export async function continueRunAsNew(
+  client: SqlExecutor,
+  lease: TaskLease,
+  options: ContinueAsNewOptions,
+): Promise<string | undefined> {
+  const result = await client.query(
+    `
+    WITH owned AS (
+      SELECT t.run_id, t.queue, t.priority
+        FROM ${SCHEMA_NAME}.task AS t
+       WHERE t.id = $1::bigint AND t.fence = $2::bigint AND t.run_id = $3::uuid
+    ), closed AS (
+      UPDATE ${SCHEMA_NAME}.run AS r
+         SET status = 'continued', closed_at = now()
+       WHERE r.id = (SELECT run_id FROM owned) AND r.closed_at IS NULL
+      RETURNING r.id, r.workflow_name, r.workflow_id
+    ), successor AS (
+      INSERT INTO ${SCHEMA_NAME}.run
+        (id, workflow_name, workflow_id, input, predecessor_id)
+      SELECT gen_random_uuid(), c.workflow_name, c.workflow_id, $4::jsonb, c.id
+        FROM closed AS c
+      RETURNING id
+    ), retired AS (
+      DELETE FROM ${SCHEMA_NAME}.task
+       WHERE id = $1::bigint
+         AND fence = $2::bigint
+         AND EXISTS (SELECT 1 FROM successor)
+      RETURNING id
+    ), scheduled AS (
+      INSERT INTO ${SCHEMA_NAME}.task (run_id, queue, priority)
+      SELECT s.id, o.queue, o.priority
+        FROM successor AS s CROSS JOIN owned AS o
+       WHERE EXISTS (SELECT 1 FROM retired)
+      RETURNING run_id
+    )
+    SELECT (SELECT run_id FROM scheduled) AS successor_id
+    `,
+    [
+      lease.taskId,
+      lease.fence,
+      options.runId,
+      encodePayload(options.input, "A successor run's input"),
+    ],
+  );
+
+  const row = (result.rows as { successor_id: string | null }[])[0];
+  return row?.successor_id ?? undefined;
 }
 
 /**
@@ -635,6 +707,96 @@ export async function getRun(
     cancelRequestedAt: row.cancel_requested_at,
     cancelReason: row.cancel_reason,
   };
+}
+
+/** How long a closed run is kept before the sweep may delete it. */
+export const DEFAULT_RETENTION: Duration = "7 days";
+
+export interface SweepOptions {
+  /** Delete runs that closed longer ago than this. Defaults to seven days. */
+  readonly olderThan?: Duration;
+  /** Runs deleted per statement. Default 1,000. */
+  readonly batchSize?: number;
+  /**
+   * Statements per call. Default 10, so one call has a bounded cost and a
+   * scheduled sweep cannot turn into an hours-long delete that blocks
+   * autovacuum behind it.
+   */
+  readonly maxBatches?: number;
+}
+
+export interface SweepResult {
+  readonly runsDeleted: number;
+  readonly batches: number;
+  /** `false` when the batch budget ran out and more runs still qualify. */
+  readonly done: boolean;
+}
+
+/**
+ * Delete runs that closed long enough ago, in batches.
+ *
+ * Steps and tasks follow through `ON DELETE CASCADE`, and a retired
+ * predecessor's link from its successor is nulled rather than blocking the
+ * delete (migration 003).
+ *
+ * Batched rather than one statement because design doc §9 sizes this at
+ * millions of rows a day: a single unbounded `DELETE` would hold a long
+ * transaction, bloat the table, and keep autovacuum from reclaiming anything
+ * while it ran. §9 also records why this is not `DROP PARTITION` — partitioning
+ * would have put `created_at` in `step`'s primary key and made every journal
+ * read scan every partition.
+ *
+ * Safe to run repeatedly; `done: false` means call it again.
+ */
+export async function sweepClosedRuns(
+  client: SqlExecutor,
+  options: SweepOptions = {},
+): Promise<SweepResult> {
+  const olderThanMs = parseDuration(options.olderThan ?? DEFAULT_RETENTION);
+  const batchSize = options.batchSize ?? 1_000;
+  const maxBatches = options.maxBatches ?? 10;
+
+  if (!Number.isInteger(batchSize) || batchSize < 1) {
+    throw new InvalidArgumentError(
+      `batchSize must be an integer of at least 1, received ${batchSize}.`,
+    );
+  }
+  if (!Number.isInteger(maxBatches) || maxBatches < 1) {
+    throw new InvalidArgumentError(
+      `maxBatches must be an integer of at least 1, received ${maxBatches}.`,
+    );
+  }
+
+  let runsDeleted = 0;
+  let batches = 0;
+
+  for (; batches < maxBatches; ) {
+    const result = await client.query(
+      `
+      DELETE FROM ${SCHEMA_NAME}.run
+       WHERE id IN (
+               SELECT id FROM ${SCHEMA_NAME}.run
+                WHERE closed_at IS NOT NULL
+                  AND closed_at < now() - make_interval(
+                        secs => $1::double precision / 1000
+                      )
+                ORDER BY closed_at
+                LIMIT $2
+             )
+      RETURNING id
+      `,
+      [olderThanMs, batchSize],
+    );
+
+    batches += 1;
+    runsDeleted += result.rows.length;
+
+    if (result.rows.length < batchSize) {
+      return { runsDeleted, batches, done: true };
+    }
+  }
+
+  return { runsDeleted, batches, done: false };
 }
 
 export interface QueueHealth {
