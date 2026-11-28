@@ -1,5 +1,6 @@
+import { stepOutputRef, type BlobStore } from "./blobs.js";
 import { InvalidArgumentError } from "./errors.js";
-import { encodeError, encodePayload } from "./payload.js";
+import { encodeError, loadPayload, storePayload } from "./payload.js";
 import { SCHEMA_NAME, type SqlExecutor } from "./sql.js";
 
 export type StepStatus = "running" | "completed" | "failed";
@@ -29,6 +30,8 @@ export interface CompleteStepOptions {
   readonly key: string;
   /** The step's result. `undefined` is stored as SQL NULL. */
   readonly output?: unknown;
+  /** Offloads a result larger than the threshold instead of refusing it. */
+  readonly blobs?: BlobStore;
 }
 
 export interface FailStepOptions {
@@ -55,28 +58,37 @@ export interface FailStepOptions {
 export async function readJournal(
   client: SqlExecutor,
   runId: string,
+  options: { readonly blobs?: BlobStore } = {},
 ): Promise<Journal> {
   const result = await client.query(
     `
-    SELECT key, status, attempt, output, error, started_at, completed_at
+    SELECT key, status, attempt, output, output_ref, error, started_at, completed_at
       FROM ${SCHEMA_NAME}.step
      WHERE run_id = $1::uuid
     `,
     [runId],
   );
 
+  const rows = result.rows as StepRow[];
+  // Offloaded results are fetched together rather than one after another: a
+  // resume reads the whole journal, and serialising those round trips would
+  // make resume cost scale with how many large steps the run has.
+  const outputs = await Promise.all(
+    rows.map((row) => loadPayload(row.output, row.output_ref, options.blobs)),
+  );
+
   const journal = new Map<string, JournalEntry>();
-  for (const row of result.rows as StepRow[]) {
+  rows.forEach((row, index) => {
     journal.set(row.key, {
       key: row.key,
       status: row.status,
       attempt: row.attempt,
-      output: row.output,
+      output: outputs[index],
       error: row.error,
       startedAt: row.started_at,
       completedAt: row.completed_at,
     });
-  }
+  });
   return journal;
 }
 
@@ -142,13 +154,18 @@ export async function completeStep(
 ): Promise<boolean> {
   requireKey(options.key);
 
+  const stored = await storePayload(options.output, "A step's result", {
+    ref: stepOutputRef(options.runId, options.key),
+    blobs: options.blobs,
+  });
+
   const result = await client.query(
     `
     WITH recorded AS (
       UPDATE ${SCHEMA_NAME}.step
          SET status       = 'completed',
              output       = $3::jsonb,
-             output_ref   = NULL,
+             output_ref   = $4,
              error        = NULL,
              completed_at = now()
        WHERE run_id = $1::uuid AND key = $2 AND status <> 'completed'
@@ -159,7 +176,7 @@ export async function completeStep(
      WHERE id = (SELECT run_id FROM recorded)
     RETURNING id
     `,
-    [options.runId, options.key, encodePayload(options.output, "A step's result")],
+    [options.runId, options.key, stored.json, stored.ref],
   );
 
   return result.rows.length === 1;
@@ -213,6 +230,7 @@ interface StepRow {
   status: StepStatus;
   attempt: number;
   output: unknown;
+  output_ref: string | null;
   error: unknown;
   started_at: Date;
   completed_at: Date | null;

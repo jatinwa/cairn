@@ -13,6 +13,7 @@ import {
   type ClaimedTask,
   type RunRecord,
 } from "./store.js";
+import type { BlobStore } from "./blobs.js";
 import type { Tracer } from "./tracing.js";
 import type { RegisteredWorkflow } from "./workflow.js";
 
@@ -65,6 +66,8 @@ export interface WorkerOptions {
   readonly tracer?: Tracer;
   /** Journal entries a run may hold before `continueAsNew` is required. */
   readonly journalLimit?: number;
+  /** Where payloads too large for a row go. */
+  readonly blobs?: BlobStore;
 }
 
 export interface StopOptions {
@@ -114,6 +117,7 @@ export function createWorker(options: WorkerOptions): Worker {
     ...(options.journalLimit === undefined
       ? {}
       : { journalLimit: options.journalLimit }),
+    ...(options.blobs === undefined ? {} : { blobs: options.blobs }),
   };
 
   const inFlight = new Set<string>();

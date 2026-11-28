@@ -1,3 +1,4 @@
+import type { BlobStore } from "./blobs.js";
 import type { Duration } from "./duration.js";
 import { inSpan, noopTracer, type Span, type Tracer } from "./tracing.js";
 import { readJournal } from "./journal.js";
@@ -34,6 +35,11 @@ export interface ExecuteDeps {
   readonly tracer?: Tracer;
   /** Journal entries a run may hold before `continueAsNew` is required. */
   readonly journalLimit?: number;
+  /**
+   * Where payloads too large for a row go. Must be the same store the run was
+   * started with, or reading an offloaded payload back will throw.
+   */
+  readonly blobs?: BlobStore;
 }
 
 export type ExecutionOutcome =
@@ -117,7 +123,7 @@ async function execute(
 ): Promise<ExecutionOutcome> {
   const { client, workflows } = deps;
 
-  const run = await getRun(client, task.runId);
+  const run = await getRun(client, task.runId, { blobs: deps.blobs });
   if (run === undefined || run.closedAt !== null) {
     return { kind: "fenced" };
   }
@@ -161,12 +167,13 @@ async function execute(
   const state: ExecutionState = {
     runId: task.runId,
     client,
-    journal: await readJournal(client, task.runId),
+    journal: await readJournal(client, task.runId, { blobs: deps.blobs }),
     policy: resolveRetryPolicy(definition.retry),
     occurrences: new Map(),
     inFlight: new Map(),
     signal: controller.signal,
     tracer,
+    blobs: deps.blobs,
     journalLimit: deps.journalLimit ?? DEFAULT_JOURNAL_LIMIT,
     added: 0,
     suspend: (next) => {
@@ -217,6 +224,7 @@ async function execute(
       runId: task.runId,
       status: "completed",
       output: settled.output,
+      blobs: deps.blobs,
     });
     return closed ? { kind: "completed", output: settled.output } : { kind: "fenced" };
   }
@@ -257,6 +265,7 @@ async function handleSuspension(
     const successorRunId = await continueRunAsNew(deps.client, task, {
       runId: task.runId,
       input: suspension.input,
+      blobs: deps.blobs,
     });
     return successorRunId === undefined
       ? { kind: "fenced" }

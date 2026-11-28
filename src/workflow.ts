@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 
+import type { BlobStore } from "./blobs.js";
 import { parseDuration, type Duration } from "./duration.js";
 import { CairnError, EngineError, JournalLimitError } from "./errors.js";
 import { beginStep, completeStep, failStep, type Journal } from "./journal.js";
@@ -109,6 +110,7 @@ export interface ExecutionState {
   /** Aborted when this run has been asked to stop. */
   readonly signal: AbortSignal;
   readonly tracer: Tracer;
+  readonly blobs?: BlobStore | undefined;
   /** Journal entries this run may hold before `continueAsNew` is required. */
   readonly journalLimit: number;
   /** New journal entries opened during this attempt. */
@@ -288,7 +290,12 @@ export async function step<T>(
   }
 
   await engine(state, `record the result of ${key}`, () =>
-    completeStep(state.client, { runId: state.runId, key, output }),
+    completeStep(state.client, {
+      runId: state.runId,
+      key,
+      output,
+      blobs: state.blobs,
+    }),
   );
   return output;
 }

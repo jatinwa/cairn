@@ -186,7 +186,12 @@ describe.skipIf(!hasDatabase)("sweepClosedRuns", () => {
 
       const result = await sweepClosedRuns(client, { olderThan: "7 days" });
 
-      expect(result).toEqual({ runsDeleted: 1, batches: 1, done: true });
+      expect(result).toEqual({
+        runsDeleted: 1,
+        batches: 1,
+        done: true,
+        blobsDeleted: 0,
+      });
       expect(await getRun(client, old)).toBeUndefined();
       expect(await getRun(client, recent)).toBeDefined();
     });
@@ -263,7 +268,12 @@ describe.skipIf(!hasDatabase)("sweepClosedRuns", () => {
         batchSize: 2,
         maxBatches: 2,
       });
-      expect(partial).toEqual({ runsDeleted: 4, batches: 2, done: false });
+      expect(partial).toEqual({
+        runsDeleted: 4,
+        batches: 2,
+        done: false,
+        blobsDeleted: 0,
+      });
 
       const rest = await sweepClosedRuns(client, {
         olderThan: "7 days",

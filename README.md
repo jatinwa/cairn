@@ -112,6 +112,27 @@ The successor keeps the same `workflowId`, starts with an empty journal, and is 
 its predecessor. Every resume replays the workflow function, so an unbounded journal means an
 ever-slower resume; past 10,000 entries a run fails and says to call this.
 
+Payloads over 32 KB go to object storage instead of into the row, if you give the worker
+somewhere to put them:
+
+```ts
+const blobs: BlobStore = {
+  put: (ref, body) => s3.send(new PutObjectCommand({ Bucket, Key: ref, Body: body })),
+  get: async (ref) =>
+    (await s3.send(new GetObjectCommand({ Bucket, Key: ref }))).Body!.transformToString(),
+  delete: (refs) =>
+    s3.send(new DeleteObjectsCommand({ Bucket, Delete: { Objects: refs.map((Key) => ({ Key })) } })),
+};
+
+createWorker({ client: pool, workflows, blobs });
+await startRun(pool, { workflowName: "report", workflowId: "a", input, blobs });
+```
+
+Three methods, and no dependency on our side. Without a store nothing changes — payloads stay
+inline up to 1 MB and are refused above it — so adding one only ever widens what works. Pass
+the same store to `sweepClosedRuns`, or offloaded payloads outlive the runs that referenced
+them.
+
 Closed runs are swept on a schedule you own:
 
 ```ts
@@ -178,6 +199,7 @@ does not silently retry forever.
 | `store.ts` → `queueHealth` | Whether the queue is moving, and the stalled-run counts |
 | `tracing.ts` | The `Tracer` hook — an OpenTelemetry-shaped seam with no dependency |
 | `payload.ts` | Payload size limits, and error truncation that never blocks a close |
+| `blobs.ts` | The `BlobStore` seam, and the per-run refs offloaded payloads live at |
 | `store.ts` → `sweepClosedRuns` | Batched retention deletes |
 
 The schema lives in `migrations/`, inside a dedicated `cairn` Postgres schema so it cannot
@@ -193,8 +215,8 @@ await client.connect();
 await migrate(client); // safe to call on every boot
 ```
 
-Still to come: offloading large payloads to object storage (the `*_ref` columns exist and are
-unused), a CLI, and the load testing that checks the capacity arithmetic in the design doc.
+Still to come: a CLI that renders a run's journal as a timeline, and the load testing that
+checks the capacity arithmetic in the design doc.
 
 ## Development
 

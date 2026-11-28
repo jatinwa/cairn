@@ -113,10 +113,21 @@ export {
 export {
   encodeError,
   encodePayload,
+  loadPayload,
+  storePayload,
   PayloadTooLargeError,
   MAX_PAYLOAD_BYTES,
   OFFLOAD_THRESHOLD_BYTES,
+  type StoredPayload,
+  type StorePayloadOptions,
 } from "./payload.js";
+
+export {
+  runInputRef,
+  runOutputRef,
+  stepOutputRef,
+  type BlobStore,
+} from "./blobs.js";
 
 export { parseDuration, type Duration } from "./duration.js";
 

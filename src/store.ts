@@ -1,6 +1,13 @@
+import { randomUUID } from "node:crypto";
+
+import {
+  runInputRef,
+  runOutputRef,
+  type BlobStore,
+} from "./blobs.js";
 import { parseDuration, type Duration } from "./duration.js";
 import { CairnError, InvalidArgumentError } from "./errors.js";
-import { encodeError, encodePayload } from "./payload.js";
+import { encodeError, loadPayload, storePayload } from "./payload.js";
 import { OPEN_STATUSES_SQL, SCHEMA_NAME, type SqlExecutor } from "./sql.js";
 
 export type RunStatus =
@@ -29,6 +36,8 @@ export interface CloseRunOptions {
   readonly output?: unknown;
   /** The failure, for a `failed` close. Serialised with `serialiseError`. */
   readonly error?: unknown;
+  /** Offloads a large output. Errors are truncated, never offloaded. */
+  readonly blobs?: BlobStore;
 }
 
 /** How long a claim holds a task before another worker may take it. */
@@ -70,6 +79,8 @@ export interface StartRunOptions {
   readonly availableAt?: Date;
   /** Higher is claimed first. Defaults to 0. */
   readonly priority?: number;
+  /** Offloads an input larger than the threshold instead of refusing it. */
+  readonly blobs?: BlobStore;
 }
 
 export interface StartRunResult {
@@ -148,13 +159,23 @@ export async function startRun(
   const queue = options.queue ?? "default";
   requireNonEmpty(queue, "queue");
 
+  // The id is generated here rather than by the database, because an offloaded
+  // input needs a ref before the row exists to derive one from.
+  const candidateId = randomUUID();
+  const stored = await storePayload(options.input, "A run's input", {
+    ref: runInputRef(candidateId),
+    blobs: options.blobs,
+  });
+
   const values = [
     options.workflowName,
     options.workflowId,
-    encodePayload(options.input, "A run's input"),
+    stored.json,
     queue,
     options.availableAt ?? null,
     options.priority ?? 0,
+    candidateId,
+    stored.ref,
   ];
 
   // Three passes at most. The insert and the follow-up read are separate
@@ -167,8 +188,9 @@ export async function startRun(
     const inserted = await client.query(
       `
       WITH inserted AS (
-        INSERT INTO ${SCHEMA_NAME}.run (id, workflow_name, workflow_id, input)
-        VALUES (gen_random_uuid(), $1, $2, $3::jsonb)
+        INSERT INTO ${SCHEMA_NAME}.run
+          (id, workflow_name, workflow_id, input, input_ref)
+        VALUES ($7::uuid, $1, $2, $3::jsonb, $8)
         ON CONFLICT (workflow_name, workflow_id) WHERE ${OPEN_STATUSES_SQL}
         DO NOTHING
         RETURNING id
@@ -198,6 +220,12 @@ export async function startRun(
 
     const open = (existing.rows as { id: string }[])[0];
     if (open !== undefined) {
+      // We lost the deduplication race, so the blob we uploaded for the run we
+      // did not create is unreferenced. Best effort: a store without `delete`
+      // keeps it, and the `runs/<id>/` prefix makes it findable later.
+      if (stored.ref !== null) {
+        await options.blobs?.delete?.([stored.ref]).catch(() => undefined);
+      }
       return { runId: open.id, created: false };
     }
   }
@@ -483,6 +511,11 @@ export async function closeRun(
     );
   }
 
+  const stored = await storePayload(options.output, "A run's output", {
+    ref: runOutputRef(options.runId),
+    blobs: options.blobs,
+  });
+
   const result = await client.query(
     `
     WITH owned AS (
@@ -490,10 +523,11 @@ export async function closeRun(
        WHERE id = $1::bigint AND fence = $2::bigint AND run_id = $3::uuid
     ), closed AS (
       UPDATE ${SCHEMA_NAME}.run
-         SET status    = $4::${SCHEMA_NAME}.run_status,
-             closed_at = now(),
-             output    = $5::jsonb,
-             error     = $6::jsonb
+         SET status     = $4::${SCHEMA_NAME}.run_status,
+             closed_at  = now(),
+             output     = $5::jsonb,
+             output_ref = $7,
+             error      = $6::jsonb
        WHERE id = (SELECT run_id FROM owned) AND closed_at IS NULL
       RETURNING id
     ), removed AS (
@@ -510,8 +544,9 @@ export async function closeRun(
       lease.fence,
       options.runId,
       options.status,
-      encodePayload(options.output, "A run's output"),
+      stored.json,
       options.error === undefined ? null : encodeError(options.error),
+      stored.ref,
     ],
   );
 
@@ -523,6 +558,8 @@ export interface ContinueAsNewOptions {
   readonly runId: string;
   /** The successor's input. `undefined` becomes SQL NULL. */
   readonly input?: unknown;
+  /** Offloads a large successor input. */
+  readonly blobs?: BlobStore;
 }
 
 /**
@@ -546,6 +583,12 @@ export async function continueRunAsNew(
   lease: TaskLease,
   options: ContinueAsNewOptions,
 ): Promise<string | undefined> {
+  const successorId = randomUUID();
+  const stored = await storePayload(options.input, "A successor run's input", {
+    ref: runInputRef(successorId),
+    blobs: options.blobs,
+  });
+
   const result = await client.query(
     `
     WITH owned AS (
@@ -559,8 +602,8 @@ export async function continueRunAsNew(
       RETURNING r.id, r.workflow_name, r.workflow_id
     ), successor AS (
       INSERT INTO ${SCHEMA_NAME}.run
-        (id, workflow_name, workflow_id, input, predecessor_id)
-      SELECT gen_random_uuid(), c.workflow_name, c.workflow_id, $4::jsonb, c.id
+        (id, workflow_name, workflow_id, input, input_ref, predecessor_id)
+      SELECT $5::uuid, c.workflow_name, c.workflow_id, $4::jsonb, $6, c.id
         FROM closed AS c
       RETURNING id
     ), retired AS (
@@ -582,7 +625,9 @@ export async function continueRunAsNew(
       lease.taskId,
       lease.fence,
       options.runId,
-      encodePayload(options.input, "A successor run's input"),
+      stored.json,
+      successorId,
+      stored.ref,
     ],
   );
 
@@ -671,14 +716,21 @@ export async function parkRun(
   return row?.parked === 1;
 }
 
-/** Read a run, or `undefined` if there is no such run. */
+/**
+ * Read a run, or `undefined` if there is no such run.
+ *
+ * Pass the same `blobs` the run was started with, or an offloaded input or
+ * output will throw rather than come back empty.
+ */
 export async function getRun(
   client: SqlExecutor,
   runId: string,
+  options: { readonly blobs?: BlobStore } = {},
 ): Promise<RunRecord | undefined> {
   const result = await client.query(
     `
-    SELECT id, workflow_name, workflow_id, status, input, output, error,
+    SELECT id, workflow_name, workflow_id, status, input, input_ref,
+           output, output_ref, error,
            stall_reason, journal_len, created_at, closed_at,
            cancel_requested_at, cancel_reason
       FROM ${SCHEMA_NAME}.run
@@ -692,13 +744,18 @@ export async function getRun(
     return undefined;
   }
 
+  const [input, output] = await Promise.all([
+    loadPayload(row.input, row.input_ref, options.blobs),
+    loadPayload(row.output, row.output_ref, options.blobs),
+  ]);
+
   return {
     id: row.id,
     workflowName: row.workflow_name,
     workflowId: row.workflow_id,
     status: row.status,
-    input: row.input,
-    output: row.output,
+    input,
+    output,
     error: row.error,
     stallReason: row.stall_reason,
     journalLen: row.journal_len,
@@ -723,6 +780,11 @@ export interface SweepOptions {
    * autovacuum behind it.
    */
   readonly maxBatches?: number;
+  /**
+   * Deletes the offloaded payloads of the runs swept. Without it, blobs outlive
+   * their runs and nothing is left pointing at them.
+   */
+  readonly blobs?: BlobStore;
 }
 
 export interface SweepResult {
@@ -730,6 +792,8 @@ export interface SweepResult {
   readonly batches: number;
   /** `false` when the batch budget ran out and more runs still qualify. */
   readonly done: boolean;
+  /** Offloaded payloads handed to `blobs.delete`. */
+  readonly blobsDeleted: number;
 }
 
 /**
@@ -768,35 +832,95 @@ export async function sweepClosedRuns(
   }
 
   let runsDeleted = 0;
+  let blobsDeleted = 0;
   let batches = 0;
 
-  for (; batches < maxBatches; ) {
-    const result = await client.query(
+  while (batches < maxBatches) {
+    if (options.blobs === undefined) {
+      // No store: one statement, nothing to collect.
+      const result = await client.query(
+        `
+        DELETE FROM ${SCHEMA_NAME}.run
+         WHERE id IN (
+                 SELECT id FROM ${SCHEMA_NAME}.run
+                  WHERE closed_at IS NOT NULL
+                    AND closed_at < now() - make_interval(
+                          secs => $1::double precision / 1000
+                        )
+                  ORDER BY closed_at
+                  LIMIT $2
+               )
+        RETURNING id
+        `,
+        [olderThanMs, batchSize],
+      );
+
+      batches += 1;
+      runsDeleted += result.rows.length;
+      if (result.rows.length < batchSize) {
+        return { runsDeleted, batches, done: true, blobsDeleted };
+      }
+      continue;
+    }
+
+    // With a store, the refs have to be read before the rows go — a step's ref
+    // is only reachable through the row that cascade is about to remove.
+    const found = await client.query(
       `
-      DELETE FROM ${SCHEMA_NAME}.run
-       WHERE id IN (
-               SELECT id FROM ${SCHEMA_NAME}.run
-                WHERE closed_at IS NOT NULL
-                  AND closed_at < now() - make_interval(
-                        secs => $1::double precision / 1000
-                      )
-                ORDER BY closed_at
-                LIMIT $2
-             )
-      RETURNING id
+      SELECT r.id, r.input_ref, r.output_ref,
+             ARRAY(
+               SELECT s.output_ref FROM ${SCHEMA_NAME}.step AS s
+                WHERE s.run_id = r.id AND s.output_ref IS NOT NULL
+             ) AS step_refs
+        FROM ${SCHEMA_NAME}.run AS r
+       WHERE r.closed_at IS NOT NULL
+         AND r.closed_at < now() - make_interval(secs => $1::double precision / 1000)
+       ORDER BY r.closed_at
+       LIMIT $2
       `,
       [olderThanMs, batchSize],
     );
 
-    batches += 1;
-    runsDeleted += result.rows.length;
+    const rows = found.rows as SweepCandidateRow[];
+    if (rows.length === 0) {
+      return { runsDeleted, batches, done: true, blobsDeleted };
+    }
 
-    if (result.rows.length < batchSize) {
-      return { runsDeleted, batches, done: true };
+    const refs = rows.flatMap((row) =>
+      [row.input_ref, row.output_ref, ...row.step_refs].filter(
+        (ref): ref is string => ref !== null,
+      ),
+    );
+
+    const deleted = await client.query(
+      `DELETE FROM ${SCHEMA_NAME}.run WHERE id = ANY($1::uuid[]) RETURNING id`,
+      [rows.map((row) => row.id)],
+    );
+
+    batches += 1;
+    runsDeleted += deleted.rows.length;
+
+    // Rows first, blobs second, and never the other way round. A failure here
+    // leaks blobs, which costs money; the reverse order would leave rows
+    // pointing at payloads that no longer exist, which breaks reads.
+    if (refs.length > 0) {
+      await options.blobs.delete?.(refs);
+      blobsDeleted += refs.length;
+    }
+
+    if (rows.length < batchSize) {
+      return { runsDeleted, batches, done: true, blobsDeleted };
     }
   }
 
-  return { runsDeleted, batches, done: false };
+  return { runsDeleted, batches, done: false, blobsDeleted };
+}
+
+interface SweepCandidateRow {
+  id: string;
+  input_ref: string | null;
+  output_ref: string | null;
+  step_refs: (string | null)[];
 }
 
 export interface QueueHealth {
@@ -931,7 +1055,9 @@ interface RunRow {
   workflow_id: string;
   status: RunStatus;
   input: unknown;
+  input_ref: string | null;
   output: unknown;
+  output_ref: string | null;
   error: unknown;
   stall_reason: string | null;
   journal_len: number;
