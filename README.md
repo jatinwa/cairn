@@ -183,6 +183,21 @@ does not silently retry forever.
 
 ## What's implemented
 
+## Two entry points
+
+```ts
+import { defineWorkflow, step, createWorker, startRun } from "cairn";
+import { claimTasks, executeTask } from "cairn/engine";
+```
+
+`cairn` is the stable surface: defining workflows, running them, reading and operating runs.
+Those names are what a version number is a promise about.
+
+`cairn/engine` is what sits underneath `createWorker` — claiming, leasing, fencing, the
+journal primitives — for building a worker of your own. **Weaker guarantees**: the engine's
+shape has already changed several times, and will again. Anything in neither import is
+internal.
+
 | Module | Provides |
 |---|---|
 | `duration.ts` | `parseDuration("14 days")` → milliseconds, for timers and retry policies |
@@ -276,6 +291,19 @@ database tests skip — a green tick means they actually ran.
 run latency, the effect of batch claiming, and that every step runs exactly once under
 concurrency. Size it with `CAIRN_LOAD_RUNS`, `CAIRN_LOAD_STEPS`, `CAIRN_LOAD_WORKERS` and
 `CAIRN_LOAD_CONCURRENCY`.
+
+`npm run chaos` restarts Postgres mid-flight, abandons a lease, rejects one query in six, and
+starves the pool to one connection, checking that no step is ever lost or recorded twice.
+Every scenario passes, but **the harness is flaky**: one test per run fails with
+`Connection terminated unexpectedly`, and which one varies. See phase 18 in `PHASES.md`.
+
+Two things it established that are worth knowing if you run this:
+
+- Give the worker a **pool**, not a `pg.Client`. A Client does not reconnect after the database
+  restarts.
+- Attach a `pool.on("error", …)` listener. `pg` emits that when an idle connection dies, and an
+  unhandled `error` event takes the process down — so a database restart would otherwise kill
+  your worker, which is the opposite of the point.
 
 ## Licence
 

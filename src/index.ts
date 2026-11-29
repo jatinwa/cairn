@@ -1,10 +1,30 @@
-export {
-  executeTask,
-  type ExecuteDeps,
-  type ExecuteOptions,
-  type ExecutionOutcome,
-} from "./execute.js";
+/**
+ * `cairn` — the stable surface.
+ *
+ * Everything here is what a consumer needs to define workflows, run them, and
+ * operate the database behind them. These names are the ones a version number
+ * is a promise about.
+ *
+ * The pieces needed to build a worker of your own — claiming, leasing, fencing,
+ * the journal primitives — are in `cairn/engine`, which is deliberately a
+ * separate import with weaker guarantees. Anything in neither is internal and
+ * may change without notice.
+ */
 
+// Defining a workflow.
+export {
+  continueAsNew,
+  defineWorkflow,
+  sleep,
+  step,
+  DEFAULT_JOURNAL_LIMIT,
+  type StepOptions,
+  type WorkflowContext,
+  type WorkflowDefinition,
+  type WorkflowFunction,
+} from "./workflow.js";
+
+// Running them.
 export {
   createWorker,
   waitForRun,
@@ -14,19 +34,68 @@ export {
   type WorkerOptions,
 } from "./worker.js";
 
+// Starting, reading and stopping runs.
 export {
-  continueAsNew,
-  defineWorkflow,
-  sleep,
-  step,
-  DEFAULT_JOURNAL_LIMIT,
-  type RegisteredWorkflow,
-  type StepOptions,
-  type WorkflowContext,
-  type WorkflowDefinition,
-  type WorkflowFunction,
-} from "./workflow.js";
+  cancelRun,
+  getRun,
+  listRuns,
+  resolveRunId,
+  startRun,
+  type CancelResult,
+  type ListRunsOptions,
+  type RunIdLookup,
+  type RunRecord,
+  type RunStatus,
+  type RunSummary,
+  type StartRunOptions,
+  type StartRunResult,
+} from "./store.js";
 
+// Reading what a run has done.
+export {
+  readJournal,
+  type Journal,
+  type JournalEntry,
+  type StepStatus,
+} from "./journal.js";
+
+// Operating the database.
+export {
+  queueHealth,
+  stalledRunCounts,
+  sweepClosedRuns,
+  unparkRun,
+  DEFAULT_CLAIM_LIMIT,
+  DEFAULT_LEASE,
+  DEFAULT_RETENTION,
+  type QueueHealth,
+  type SweepOptions,
+  type SweepResult,
+} from "./store.js";
+
+export { migrate, type MigrateResult, type Migration } from "./migrate.js";
+
+// Retry policy, as configuration rather than mechanism.
+export {
+  DEFAULT_RETRY_POLICY,
+  type JitterMode,
+  type ResolvedRetryPolicy,
+  type RetryPolicy,
+} from "./retry.js";
+
+// Extension points. Both are satisfied by things you already have: `Tracer` by
+// an OpenTelemetry tracer, `BlobStore` by four lines around an S3 client.
+export { noopTracer, type Span, type SpanOptions, type Tracer } from "./tracing.js";
+export type { BlobStore } from "./blobs.js";
+export type { SqlExecutor } from "./sql.js";
+
+// Durations, because every option that takes one accepts `"14 days"`.
+export type { Duration } from "./duration.js";
+
+// Size limits, so a caller can check before submitting.
+export { MAX_PAYLOAD_BYTES, OFFLOAD_THRESHOLD_BYTES } from "./payload.js";
+
+// Errors worth catching, and the one worth throwing.
 export {
   CairnError,
   EngineError,
@@ -38,121 +107,7 @@ export {
   MigrationChecksumError,
   MigrationError,
   NonRetryableError,
-  serialiseError,
   type SerialisedError,
 } from "./errors.js";
 
-export {
-  beginStep,
-  completeStep,
-  failStep,
-  readJournal,
-  type BeginStepOptions,
-  type CompleteStepOptions,
-  type FailStepOptions,
-  type Journal,
-  type JournalEntry,
-  type StepStatus,
-} from "./journal.js";
-
-export { OPEN_STATUSES_SQL, SCHEMA_NAME, type SqlExecutor } from "./sql.js";
-
-export {
-  noopTracer,
-  type Span,
-  type SpanAttributeValue,
-  type SpanOptions,
-  type Tracer,
-} from "./tracing.js";
-
-export {
-  checksumOf,
-  loadMigrations,
-  migrate,
-  type MigrateResult,
-  type Migration,
-} from "./migrate.js";
-
-export {
-  cancelRun,
-  claimTasks,
-  closeRun,
-  continueRunAsNew,
-  deleteTask,
-  getRun,
-  heartbeatTask,
-  listRuns,
-  markRunRunning,
-  markRunSleeping,
-  parkRun,
-  unparkRun,
-  queueHealth,
-  releaseTask,
-  resolveRunId,
-  stalledRunCounts,
-  startRun,
-  sweepClosedRuns,
-  DEFAULT_RETENTION,
-  DEFAULT_CLAIM_LIMIT,
-  DEFAULT_LEASE,
-  type CancelResult,
-  type ClaimOptions,
-  type ClaimedTask,
-  type CloseRunOptions,
-  type ClosedRunStatus,
-  type ContinueAsNewOptions,
-  type HeartbeatResult,
-  type ListRunsOptions,
-  type QueueHealth,
-  type RunIdLookup,
-  type RunSummary,
-  type ReleaseOptions,
-  type RunRecord,
-  type RunStatus,
-  type StartRunOptions,
-  type StartRunResult,
-  type SweepOptions,
-  type SweepResult,
-  type TaskLease,
-} from "./store.js";
-
-export {
-  encodeError,
-  encodePayload,
-  loadPayload,
-  storePayload,
-  PayloadTooLargeError,
-  MAX_PAYLOAD_BYTES,
-  OFFLOAD_THRESHOLD_BYTES,
-  type StoredPayload,
-  type StorePayloadOptions,
-} from "./payload.js";
-
-export {
-  runInputRef,
-  runOutputRef,
-  stepOutputRef,
-  type BlobStore,
-} from "./blobs.js";
-
-export { parseDuration, type Duration } from "./duration.js";
-
-export {
-  assertStepName,
-  idempotencyKey,
-  stepKey,
-  MAX_STEP_NAME_LENGTH,
-  STEP_KEY_SEPARATOR,
-} from "./keys.js";
-
-export {
-  DEFAULT_RETRY_POLICY,
-  errorType,
-  isRetryable,
-  resolveRetryPolicy,
-  retryDelay,
-  shouldRetry,
-  type JitterMode,
-  type ResolvedRetryPolicy,
-  type RetryPolicy,
-} from "./retry.js";
+export { PayloadTooLargeError } from "./payload.js";
