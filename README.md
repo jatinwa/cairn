@@ -200,6 +200,7 @@ does not silently retry forever.
 | `tracing.ts` | The `Tracer` hook — an OpenTelemetry-shaped seam with no dependency |
 | `payload.ts` | Payload size limits, and error truncation that never blocks a close |
 | `blobs.ts` | The `BlobStore` seam, and the per-run refs offloaded payloads live at |
+| `cli/` | The `cairn` command — pure formatters, and a thin shell around them |
 | `store.ts` → `sweepClosedRuns` | Batched retention deletes |
 
 The schema lives in `migrations/`, inside a dedicated `cairn` Postgres schema so it cannot
@@ -215,8 +216,42 @@ await client.connect();
 await migrate(client); // safe to call on every boot
 ```
 
-Still to come: a CLI that renders a run's journal as a timeline, and the load testing that
-checks the capacity arithmetic in the design doc.
+Still to come: the load testing that checks the capacity arithmetic in the design doc, and a
+chaos suite.
+
+## The CLI
+
+```bash
+npx cairn migrate                   # apply migrations
+npx cairn runs                      # recent runs
+npx cairn show 65d40f5e             # a run's journal as a timeline
+npx cairn health                    # is the queue moving?
+npx cairn cancel 65d40f5e --reason "customer asked"
+npx cairn unpark 65d40f5e           # make a parked run claimable again
+npx cairn sweep --older-than '7 days'
+```
+
+Reads `DATABASE_URL`, and needs `pg` installed alongside it — imported only when the CLI
+actually runs, so the library itself still has no runtime dependencies.
+
+`show` is the one to reach for when something has gone wrong:
+
+```
+run      65d40f5e-a171-4234-900a-ac9ff077a1ff
+workflow onboard  key cust-1
+status   failed
+started  1m ago
+closed   1m ago
+
+ +   charge-card#0    completed  7ms      {"id":"ch_1a2b3c","amount":1999}
+ +   provision#0      completed  4ms      "acct_99" (attempt 3)
+ +   settle#0         completed  4ms      {"until":"2026-11-28T18:34:48.565Z"}
+ x   welcome-email#0  failed     4ms      smtp timeout after 30s (attempt 3)
+```
+
+The card was charged once, provisioning took three attempts, the sleep recorded when it
+should wake, and the email failed for good. Run ids can be given as the short form the
+listing prints.
 
 ## Development
 

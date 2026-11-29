@@ -106,6 +106,30 @@ export interface RunRecord {
   readonly cancelReason: string | null;
 }
 
+/**
+ * A run without its payloads, for listings.
+ *
+ * Deliberately not {@link RunRecord}: listing twenty runs should not fetch
+ * twenty offloaded inputs from object storage to show their status.
+ */
+export interface RunSummary {
+  readonly id: string;
+  readonly workflowName: string;
+  readonly workflowId: string;
+  readonly status: RunStatus;
+  readonly stallReason: string | null;
+  readonly journalLen: number;
+  readonly createdAt: Date;
+  readonly closedAt: Date | null;
+}
+
+export interface ListRunsOptions {
+  readonly status?: RunStatus;
+  readonly workflowName?: string;
+  /** Default 20. */
+  readonly limit?: number;
+}
+
 export type CancelResult =
   /** Nobody was working on it, so it is already closed as cancelled. */
   | "cancelled"
@@ -716,6 +740,126 @@ export async function parkRun(
   return row?.parked === 1;
 }
 
+export type RunIdLookup =
+  | { readonly kind: "found"; readonly runId: string }
+  | { readonly kind: "ambiguous"; readonly matches: number }
+  | { readonly kind: "not-found" };
+
+/**
+ * Resolve a run id or a unique prefix of one.
+ *
+ * Listings show a short id because a full UUID per row is unreadable, so
+ * anything that takes a run id has to accept what the listing printed —
+ * otherwise the two commands cannot be used together, which is how this
+ * started out.
+ */
+export async function resolveRunId(
+  client: SqlExecutor,
+  idOrPrefix: string,
+): Promise<RunIdLookup> {
+  if (!/^[0-9a-f-]+$/i.test(idOrPrefix)) {
+    throw new InvalidArgumentError(
+      `${JSON.stringify(idOrPrefix)} is not a run id. Run ids are hexadecimal.`,
+    );
+  }
+  if (idOrPrefix.length < 4 || idOrPrefix.length > 36) {
+    throw new InvalidArgumentError(
+      `${JSON.stringify(idOrPrefix)} is ${idOrPrefix.length} characters. ` +
+        `Give between 4 and 36 — a one-character prefix would match almost anything.`,
+    );
+  }
+
+  const result = await client.query(
+    `
+    SELECT id FROM ${SCHEMA_NAME}.run
+     WHERE id::text LIKE $1 || '%'
+     LIMIT 2
+    `,
+    [idOrPrefix.toLowerCase()],
+  );
+
+  const rows = result.rows as { id: string }[];
+  if (rows.length === 0) {
+    return { kind: "not-found" };
+  }
+  if (rows.length > 1) {
+    return { kind: "ambiguous", matches: rows.length };
+  }
+  return { kind: "found", runId: rows[0]!.id };
+}
+
+/** Most recently created runs first, without their payloads. */
+export async function listRuns(
+  client: SqlExecutor,
+  options: ListRunsOptions = {},
+): Promise<RunSummary[]> {
+  const limit = options.limit ?? 20;
+  if (!Number.isInteger(limit) || limit < 1) {
+    throw new InvalidArgumentError(
+      `limit must be an integer of at least 1, received ${limit}.`,
+    );
+  }
+
+  const result = await client.query(
+    `
+    SELECT id, workflow_name, workflow_id, status, stall_reason, journal_len,
+           created_at, closed_at
+      FROM ${SCHEMA_NAME}.run
+     WHERE ($1::text IS NULL OR status::text = $1::text)
+       AND ($2::text IS NULL OR workflow_name = $2::text)
+     ORDER BY created_at DESC
+     LIMIT $3
+    `,
+    [options.status ?? null, options.workflowName ?? null, limit],
+  );
+
+  return (result.rows as RunSummaryRow[]).map((row) => ({
+    id: row.id,
+    workflowName: row.workflow_name,
+    workflowId: row.workflow_id,
+    status: row.status,
+    stallReason: row.stall_reason,
+    journalLen: row.journal_len,
+    createdAt: row.created_at,
+    closedAt: row.closed_at,
+  }));
+}
+
+/**
+ * Make a parked run claimable again and clear its reason. Returns `false` if
+ * the run is not parked.
+ *
+ * The counterpart to {@link parkRun}, and the reason parking sets
+ * `available_at` to `'infinity'` rather than deleting the task: un-parking is
+ * putting a real timestamp back. Without this a parked run would be stuck
+ * forever, which would make parking a worse outcome than failing.
+ *
+ * Not fence-gated. A parked task holds no lease, and this is an operator
+ * action rather than a worker one.
+ */
+export async function unparkRun(
+  client: SqlExecutor,
+  runId: string,
+): Promise<boolean> {
+  const result = await client.query(
+    `
+    WITH cleared AS (
+      UPDATE ${SCHEMA_NAME}.run
+         SET stall_reason = NULL
+       WHERE id = $1::uuid AND closed_at IS NULL AND stall_reason IS NOT NULL
+      RETURNING id
+    )
+    UPDATE ${SCHEMA_NAME}.task
+       SET available_at = now()
+     WHERE run_id = (SELECT id FROM cleared)
+    RETURNING id
+    `,
+    [runId],
+  );
+
+  return result.rows.length === 1;
+}
+
 /**
  * Read a run, or `undefined` if there is no such run.
  *
@@ -914,6 +1058,17 @@ export async function sweepClosedRuns(
   }
 
   return { runsDeleted, batches, done: false, blobsDeleted };
+}
+
+interface RunSummaryRow {
+  id: string;
+  workflow_name: string;
+  workflow_id: string;
+  status: RunStatus;
+  stall_reason: string | null;
+  journal_len: number;
+  created_at: Date;
+  closed_at: Date | null;
 }
 
 interface SweepCandidateRow {

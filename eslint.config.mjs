@@ -32,10 +32,13 @@ export default tseslint.config(
       "@typescript-eslint/no-non-null-assertion": "off",
     },
   },
-  // Config files are plain ESM and deliberately outside tsconfig's `include`,
-  // so type-aware rules have no program for them.
+  // Config files and the bin wrapper are plain ESM, deliberately outside
+  // tsconfig's `include`, so type-aware rules have no program for them.
   {
     files: ["**/*.{js,mjs,cjs}"],
     extends: [tseslint.configs.disableTypeChecked],
+    languageOptions: {
+      globals: { process: "readonly", console: "readonly" },
+    },
   },
 );
