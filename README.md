@@ -4,10 +4,12 @@ Durable execution for applications that already have Postgres.
 
 [![CI](https://github.com/jatinwa/cairn/actions/workflows/ci.yml/badge.svg)](https://github.com/jatinwa/cairn/actions/workflows/ci.yml)
 
-> **Status: pre-alpha.**
-> Workflows run, survive a crash at any point, and a worker polls for them. No published
-> package and no API stability, and plenty from the design is still missing — cancellation,
-> tracing, retention. The name is a placeholder pending an npm and trademark check.
+> **Status: pre-alpha.** Workflows run, survive a crash at any point, and a worker polls for
+> them. Nothing is published yet.
+>
+> **The name is not settled.** `cairn` is already taken on npm — an unrelated React Native
+> styling package, last published in 2022 — so this ships under a different or scoped name,
+> and that decision has not been made.
 
 ---
 

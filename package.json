@@ -4,6 +4,15 @@
   "private": true,
   "description": "Durable execution for applications that already have Postgres.",
   "license": "MIT",
+  "author": "jatinwa",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jatinwa/cairn.git"
+  },
+  "bugs": {
+    "url": "https://github.com/jatinwa/cairn/issues"
+  },
+  "homepage": "https://github.com/jatinwa/cairn#readme",
   "type": "module",
   "engines": {
     "node": ">=22.12"
@@ -32,6 +41,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",
     "test": "vitest run",

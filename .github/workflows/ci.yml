@@ -31,20 +31,34 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
 
-      # The migrations ship as .sql files alongside the compiled output rather
-      # than being compiled into it, so they depend on `files` in package.json
-      # being right. If they fall out of the tarball, every install is broken
-      # at runtime and nothing else in this pipeline would notice.
-      - name: Published package includes the migrations
+      # Several things ship as files rather than as compiled output, so they
+      # depend on `files` and `exports` in package.json being right: the .sql
+      # migrations, the CLI's shebang wrapper, and the second entry point. If
+      # any falls out of the tarball the install is broken at runtime, and
+      # nothing else in this pipeline would notice.
+      - name: Published package is complete
         # `shell: bash` for pipefail. The default Linux shell is `bash -e`
         # without it, so `npm pack | tee` would report tee's exit code.
         shell: bash
         run: |
           npm pack --dry-run 2>&1 | tee "$RUNNER_TEMP/pack.txt"
-          if ! grep -q 'migrations/001_init.sql' "$RUNNER_TEMP/pack.txt"; then
-            echo "::error::migrations/001_init.sql is missing from the package tarball; migrate() would fail for every consumer."
-            exit 1
-          fi
+          missing=0
+          for path in \
+            'migrations/001_init.sql' \
+            'migrations/002_cancellation.sql' \
+            'migrations/003_retention.sql' \
+            'dist/index.js' \
+            'dist/index.d.ts' \
+            'dist/engine.js' \
+            'dist/engine.d.ts' \
+            'bin/cairn.mjs'
+          do
+            if ! grep -q "$path" "$RUNNER_TEMP/pack.txt"; then
+              echo "::error::$path is missing from the package tarball."
+              missing=1
+            fi
+          done
+          exit $missing
 
   test:
     name: node ${{ matrix.node }}, postgres ${{ matrix.postgres }}
