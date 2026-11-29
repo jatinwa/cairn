@@ -32,6 +32,7 @@
     "lint": "eslint .",
     "test": "vitest run",
     "test:watch": "vitest",
+    "bench": "vitest run --config vitest.bench.config.ts --reporter=verbose",
     "db:up": "docker run --rm -d --name cairn-pg -e POSTGRES_PASSWORD=cairn -e POSTGRES_DB=cairn -p 5433:5432 postgres:17-alpine",
     "db:down": "docker rm -f cairn-pg"
   },

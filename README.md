@@ -272,6 +272,11 @@ would rather not rely on testcontainers.
 CI runs the whole suite on Node 22 and 24 against Postgres 15, 16 and 17, and fails if the
 database tests skip — a green tick means they actually ran.
 
+`npm run bench` is separate and not part of CI. It measures statements per step, throughput,
+run latency, the effect of batch claiming, and that every step runs exactly once under
+concurrency. Size it with `CAIRN_LOAD_RUNS`, `CAIRN_LOAD_STEPS`, `CAIRN_LOAD_WORKERS` and
+`CAIRN_LOAD_CONCURRENCY`.
+
 ## Licence
 
 MIT — see [LICENSE](LICENSE).
